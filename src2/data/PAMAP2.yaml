@@ -119,8 +119,8 @@ quantization:
                 Conv: "QuanConv"
                 loss_name: "cross_entropy"
                 bitwidth_options: [2,4,8]
-                weight_quantization: "dorefa"
-                activation_quantization: "pact"
+                weight_quantization: "lsq"
+                activation_quantization: "lsq"
                 validation_function: "random_bitwidths"
                 training_method: "joint_quantization"
                 switchable_clipping: False
@@ -129,8 +129,8 @@ quantization:
         robustquant:
                 Conv: "QuanConv"
                 bitwidth_options: [2,4,8]
-                weight_quantization: "lsq"
-                activation_quantization: "lsq"
+                weight_quantization: "dorefa"
+                activation_quantization: "pact"
                 validation_function: "random_bitwidths"
                 training_method: "joint_quantization"
                 switchable_clipping: True
@@ -150,7 +150,7 @@ quantization:
                 validation_function: "random_bitwidths" # simple_validation, random_bitwidths
                 training_method: "joint_quantization" # joint_quantization, vanilla_single_precision_training
                 switchable_clipping: True
-                sat_weight_normalization: False
+                sat_weight_normalization: True
         bitmixer:
                 Conv: "QuanConv"
                 loss_name: "cross_entropy"
@@ -163,10 +163,8 @@ quantization:
                 sat_weight_normalization: False
                 bn_type: "transitional"
                 bitmixer:
-                        # Stage schedule (epochs). Stage III runs for the remaining epochs if omitted.
                         stage1_epochs: 5
                         stage2_epochs: 5
-                        # Stage III sigma schedule (global-vs-layerwise mixing probability)
                         sigma_start: 1.0
                         sigma_end: 0.25
         # pact:
@@ -391,6 +389,36 @@ TransformerV4:
                 time_augmenters: ["mixup"]
                 freq_augmenters: ["phase_shift"]
 
+CifarResNet:
+        # Architecture settings
+        model_name: "resnet20"  # Options: resnet20, resnet32, resnet44, resnet56, resnet110
+        initial_channels: 16    # Default is 16 (CIFAR standard), use 32 for wider networks
+        dropout_ratio: 0.2
+        fc_dim: 256
+
+        # Optimizer config
+        optimizer:
+                name: "AdamW"
+                start_lr: 0.0001
+                warmup_lr: 0.000001
+                min_lr: 0.000001
+                clip_grad: 5.0
+                weight_decay: 0.05
+
+        # LR scheduler
+        lr_scheduler:
+                name: "cosine"
+                warmup_prefix: True
+                warmup_epochs: 0
+                train_epochs: 50
+                start_epoch: 0
+                decay_epochs: 2
+                decay_rate: 0.2
+
+        fixed_augmenters:
+                time_augmenters: ["no"]
+                freq_augmenters: ["no"]
+
 # ------------------------------------------- Data Augmenter Configs ------------------------------------------
 # Mixup config
 mixup:
@@ -446,32 +474,3 @@ phase_shift:
 
 horizontal_flip:
         prob: 0.5
-
-MobileNetV2:
-        # Architecture settings
-        width_mult: 1.0
-        dropout_ratio: 0.2
-        fc_dim: 256
-
-  # Optimizer config
-        optimizer:
-                name: "AdamW"
-                start_lr: 0.0001
-                warmup_lr: 0.000001
-                min_lr: 0.000001
-                clip_grad: 5.0
-                weight_decay: 0.05
-
-  # LR scheduler
-        lr_scheduler:
-                name: "cosine"
-                warmup_prefix: True
-                warmup_epochs: 0
-                train_epochs: 50
-                start_epoch: 0
-                decay_epochs: 2
-                decay_rate: 0.2
-
-        fixed_augmenters:
-                time_augmenters: ["no"]
-                freq_augmenters: ["no"]

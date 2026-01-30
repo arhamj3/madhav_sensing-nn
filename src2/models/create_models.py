@@ -10,6 +10,7 @@ sys.path.insert(0, str(src2_path))
 
 from models.ResNet import build_multimodal_resnet
 from models.MobileNetV2 import build_multimodal_mobilenet_v2
+from models.CifarResNet import build_multimodal_resnet_cifar
 
 
 def create_model(config):
@@ -101,7 +102,23 @@ def create_model(config):
     selected_model_name = model_variant if model_variant else model_name
     selected_model_name_lower = str(selected_model_name).lower()
 
-    if selected_model_name_lower in ["mobilenetv2", "mobilenet_v2", "mobilenet-v2"]:
+    # CIFAR-style ResNet variants
+    cifar_variants = ["resnet20", "resnet32", "resnet44", "resnet56", "resnet110"]
+
+    if selected_model_name_lower in cifar_variants:
+        model = build_multimodal_resnet_cifar(
+            model_name=selected_model_name,
+            modality_names=modality_names,
+            location_names=location_names,
+            modality_in_channels=modality_in_channels,
+            num_classes=num_classes,
+            fc_dim=fc_dim,
+            Conv=Conv,
+            BatchNorm=BatchNorm,
+            dropout_ratio=dropout_ratio,
+            use_standard_first_layer=True,
+        )
+    elif selected_model_name_lower in ["mobilenetv2", "mobilenet_v2", "mobilenet-v2"]:
         width_mult = config.get("MobileNetV2", {}).get("width_mult", 1.0)
         model = build_multimodal_mobilenet_v2(
             modality_names=modality_names,

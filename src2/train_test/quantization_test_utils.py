@@ -4,6 +4,8 @@ import yaml
 import datetime
 import numpy as np
 
+from rel_cost import compute_conv_bitops_uniform
+
 
 def find_latest_experiment(experiments_dir):
     """
@@ -516,7 +518,118 @@ def compute_relative_memory(scheme, weight_counts, max_bitwidth=8):
     return current_bitops / max_bitops
 
 
-def generate_scheme_for_target_relative_memory(model, conv_class, bitwidth_options, target_relative_memory):
+def get_scheme_given_2bitops(num_layers, bitops_low, bitops_high, b_low, b_high, target_bitops):
+    """
+    Generate a quantization scheme for the 2-bitwidth case.
+    
+    Args:
+        num_layers: Number of layers
+        bitops_low: List of BitOPs for each layer at low bitwidth
+        bitops_high: List of BitOPs for each layer at high bitwidth
+        b_low: Low bitwidth value
+        b_high: High bitwidth value
+        target_bitops: Target total BitOPs to achieve
+    
+    Returns:
+        scheme: List of bitwidths for each layer
+        current_bitops: Actual total BitOPs achieved
+    """
+    scheme = [b_low] * num_layers
+    current_bitops = sum(bitops_low)
+    
+    sorted_indices = list(range(num_layers))
+    np.random.shuffle(sorted_indices)
+    
+    for idx in sorted_indices:
+        if current_bitops >= target_bitops:
+            break
+        delta = bitops_high[idx] - bitops_low[idx]
+        if current_bitops + delta <= target_bitops:
+            scheme[idx] = b_high
+            current_bitops += delta
+        else:
+            if abs(current_bitops + delta - target_bitops) < abs(current_bitops - target_bitops):
+                scheme[idx] = b_high
+                current_bitops += delta
+    
+    return scheme, current_bitops
+
+def get_scheme_given_3bitops(num_layers, layers, input_shapes, output_shapes, 
+                              options, target_bitops, max_bitops,
+                              bin_min, bin_max, baseline_bitwidth=8):
+    """
+    Generate a quantization scheme for the 3+ bitwidth case.
+    Greedy algorithm that can upgrade any layer through all bitwidths.
+    
+    Args:
+        num_layers: Number of layers
+        layers: List of layer modules
+        input_shapes: List of input shapes for each layer
+        output_shapes: List of output shapes for each layer
+        options: Sorted list of bitwidth options (e.g., [2, 4, 8])
+        target_bitops: Target total BitOPs to achieve
+        max_bitops: Maximum possible BitOPs (all layers at highest bitwidth)
+        bin_min: Minimum relative BitOPs for valid scheme
+        bin_max: Maximum relative BitOPs for valid scheme
+        baseline_bitwidth: Baseline bitwidth for comparison
+    
+    Returns:
+        scheme: List of bitwidths for each layer
+    """
+    # Precompute BitOPs for all layers at all bitwidths
+    all_bitops = {bw: [] for bw in options}
+    for i in range(num_layers):
+        layer, in_shape, out_shape = layers[i], input_shapes[i], output_shapes[i]
+        for bw in options:
+            all_bitops[bw].append(
+                compute_conv_bitops_uniform(layer, in_shape, out_shape, bw, baseline_bitwidth)['bitops']
+            )
+    
+    min_bitops = sum(all_bitops[options[0]])
+    
+    scheme = [options[0]] * num_layers
+    current_bitops = min_bitops
+    
+    layer_order = np.random.permutation(num_layers).tolist()
+    
+    while current_bitops < target_bitops:
+        upgraded = False
+        for layer_idx in layer_order:
+            if current_bitops >= target_bitops:
+                break
+            
+            curr_bw = scheme[layer_idx]
+            curr_bw_idx = options.index(curr_bw)
+            
+            if curr_bw_idx < len(options) - 1:
+                best_new_bw = None
+                for next_bw in options[curr_bw_idx + 1:]:
+                    # Use precomputed bitops instead of weight_counts * bw²
+                    delta = all_bitops[next_bw][layer_idx] - all_bitops[curr_bw][layer_idx]
+                    if current_bitops + delta <= target_bitops:
+                        best_new_bw = next_bw
+                    else:
+                        if best_new_bw is None:
+                            if abs(current_bitops + delta - target_bitops) < abs(current_bitops - target_bitops):
+                                best_new_bw = next_bw
+                        break
+                
+                if best_new_bw is not None:
+                    old_bw = scheme[layer_idx]
+                    # Use precomputed bitops for delta
+                    current_bitops += all_bitops[best_new_bw][layer_idx] - all_bitops[old_bw][layer_idx]
+                    scheme[layer_idx] = best_new_bw
+                    upgraded = True
+        
+        if not upgraded:
+            break
+    
+    return scheme
+
+
+def generate_scheme_for_target_relative_memory(model, conv_class, bitwidth_options, target_relative_memory, 
+                                               bin_min, bin_max, 
+                                               layers, input_shapes, output_shapes, baseline_bitwidth=8): # NEW ARGS
     """
     Generate a quantization scheme that achieves a target relative BitOps.
     
@@ -526,81 +639,50 @@ def generate_scheme_for_target_relative_memory(model, conv_class, bitwidth_optio
     max_bw = options[-1]
     min_bw = options[0]
     
-    weight_counts = get_layer_weight_counts(model, conv_class)
-    num_layers = len(weight_counts)
-    
+    weight_counts = get_layer_weight_counts(model, conv_class) # THIS IS FILTER SIZE NOW
+    # num_layers = len(weight_counts)
+    num_layers = len(layers)
+
     if num_layers == 0:
         return []
+
+    bitops_low = []
+    bitops_high = []
+    for layer, in_shape, out_shape in zip(layers, input_shapes, output_shapes):
+        bitops_low.append(compute_conv_bitops_uniform(layer, in_shape, out_shape, min_bw, baseline_bitwidth)['bitops'])
+        bitops_high.append(compute_conv_bitops_uniform(layer, in_shape, out_shape, max_bw, baseline_bitwidth)['bitops'])
     
-    # BitOps bounds (squared bitwidths)
-    max_bitops = sum(nw * max_bw ** 2 for nw in weight_counts)
-    min_bitops = sum(nw * min_bw ** 2 for nw in weight_counts)
+    # BitOps bounds (squared bitwidths) TODO:THIS WILL CHANGE BECAUSE THIS BITCOST IS WRONG WE HAVE NEW COST FUNCTIONS
+    # max_bitops = sum(nw * max_bw ** 2 for nw in weight_counts)
+    # min_bitops = sum(nw * min_bw ** 2 for nw in weight_counts)
+
+    min_bitops = sum(bitops_low)
+    max_bitops = sum(bitops_high)
     
     target_bitops = target_relative_memory * max_bitops  # ✅ Fixed
     target_bitops = np.clip(target_bitops, min_bitops, max_bitops)
     
     if len(options) == 2:
         b_low, b_high = options
+
         
-        scheme = [b_low] * num_layers
-        current_bitops = min_bitops
-        
-        sorted_indices = list(range(num_layers))
-        np.random.shuffle(sorted_indices)
-        
-        for idx in sorted_indices:
-            if current_bitops >= target_bitops:
-                break
-            delta = weight_counts[idx] * (b_high ** 2 - b_low ** 2)
-            if current_bitops + delta <= target_bitops:
-                scheme[idx] = b_high
-                current_bitops += delta
-            else:
-                if abs(current_bitops + delta - target_bitops) < abs(current_bitops - target_bitops):
-                    scheme[idx] = b_high
-                    current_bitops += delta
+        scheme, current_bitops = get_scheme_given_2bitops(num_layers, bitops_low, bitops_high, b_low, b_high, target_bitops)
+
     else:
-        scheme = [options[0]] * num_layers
-        current_bitops = min_bitops
-        
-        layer_order = np.random.permutation(num_layers).tolist()
-        
-        while current_bitops < target_bitops:
-            upgraded = False
-            for layer_idx in layer_order:
-                if current_bitops >= target_bitops:
-                    break
-                
-                curr_bw = scheme[layer_idx]
-                curr_bw_idx = options.index(curr_bw)
-                nw = weight_counts[layer_idx]
-                
-                if curr_bw_idx < len(options) - 1:
-                    best_new_bw = None
-                    for next_bw in options[curr_bw_idx + 1:]:
-                        delta = nw * (next_bw ** 2 - curr_bw ** 2)
-                        if current_bitops + delta <= target_bitops:
-                            best_new_bw = next_bw
-                        else:
-                            if best_new_bw is None:
-                                if abs(current_bitops + delta - target_bitops) < abs(current_bitops - target_bitops):
-                                    best_new_bw = next_bw
-                            break
-                    
-                    if best_new_bw is not None:
-                        old_bw = scheme[layer_idx]
-                        scheme[layer_idx] = best_new_bw
-                        current_bitops += nw * (best_new_bw ** 2 - old_bw ** 2)
-                        upgraded = True
-            
-            if not upgraded:
-                break
+        # 3+ bitwidth case: fix some layers at bit_high, run 2-case on rest
+        scheme = get_scheme_given_3bitops(
+            num_layers, layers, input_shapes, output_shapes,
+            options, target_bitops, max_bitops,
+            bin_min, bin_max, baseline_bitwidth
+        )
     
     return scheme
 
 
 def generate_schemes_in_relative_memory_bin(model, conv_class, bitwidth_options, 
                                             bin_min, bin_max, num_schemes,
+                                            layers, input_shapes, output_shapes,
+                                            baseline_bitwidth=8,
                                             max_attempts_per_scheme=100):
     """
     Generate multiple quantization schemes with relative BitOps in [bin_min, bin_max].
@@ -608,8 +690,8 @@ def generate_schemes_in_relative_memory_bin(model, conv_class, bitwidth_options,
     Returns:
         list: List of valid schemes, or None if generation failed
     """
-    weight_counts = get_layer_weight_counts(model, conv_class)
-    max_bw = max(bitwidth_options)
+    # weight_counts = get_layer_weight_counts(model, conv_class)
+    # max_bw = max(bitwidth_options)
     
     schemes = []
     
@@ -618,21 +700,37 @@ def generate_schemes_in_relative_memory_bin(model, conv_class, bitwidth_options,
         for attempt in range(max_attempts_per_scheme):
             target_relative_memory = np.random.uniform(bin_min, bin_max)
             scheme = generate_scheme_for_target_relative_memory(
-                model, conv_class, bitwidth_options, target_relative_memory
+                model, conv_class, bitwidth_options, target_relative_memory,bin_min, bin_max, layers, input_shapes, output_shapes, baseline_bitwidth=8
             )
+
+            # actual_rel_memory = compute_relative_memory(scheme, weight_counts, max_bitwidth=max_bw)
             
-            actual_rel_memory = compute_relative_memory(scheme, weight_counts, max_bitwidth=max_bw)
             
+
+                        # Compute total relative bitops across all layers
+            total_bitops = 0
+            total_bitops_baseline = 0
+            for lyr, in_shape, out_shape, bw in zip(layers, input_shapes, output_shapes, scheme):
+                result = compute_conv_bitops_uniform(lyr, in_shape, out_shape, bw, baseline_bitwidth)
+                total_bitops += result['bitops']
+                total_bitops_baseline += result['bitops_baseline']
+            
+            actual_rel_memory = total_bitops / total_bitops_baseline if total_bitops_baseline > 0 else 0
+
             if bin_min <= actual_rel_memory <= bin_max:
-                schemes.append(scheme)
+                schemes.append((actual_rel_memory, scheme)) 
                 break
         else:
             # Max attempts exhausted - return None to signal failure
-            logging.warning(
-                f"Failed to generate scheme {i+1}/{num_schemes} within bin [{bin_min}, {bin_max}] "
-                f"after {max_attempts_per_scheme} attempts"
-            )
-            return None
+
+            raise ValueError(f"Invalid test function: {test_args.test_function}, "
+                              f"Failed to generate scheme {i+1}/{num_schemes} within bin [{bin_min}, {bin_max}] "
+                              f"after {max_attempts_per_scheme} attempts")
+            # logging.warning(
+            #     f"Failed to generate scheme {i+1}/{num_schemes} within bin [{bin_min}, {bin_max}] "
+            #     f"after {max_attempts_per_scheme} attempts"
+            # )
+            # return None
     
     return schemes
 

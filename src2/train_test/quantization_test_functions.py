@@ -132,6 +132,63 @@ def test_random_bitwidths(model, test_loader, loss_fn, device,
     conv_class = get_conv_class_from_model(model)
     num_layers = get_num_quantized_layers(model, conv_class)
     logging.info(f"  Number of quantized layers: {num_layers}")
+
+    # === NEW: Extract layers, input_shapes, output_shapes via forward hooks ===
+    layers = []
+    input_shapes = []
+    output_shapes = []
+    hooks = []
+    
+    def make_hook(module):
+        def hook(mod, inp, out):
+            layers.append(module)
+            input_shapes.append(tuple(inp[0].shape) if isinstance(inp, tuple) else tuple(inp.shape))
+            output_shapes.append(tuple(out.shape))
+        return hook
+    
+    # Register hooks for all conv layers matching conv_class
+    for module in model.modules():
+        if isinstance(module, conv_class):
+            hooks.append(module.register_forward_hook(make_hook(module)))
+    
+    # Run one forward pass to capture shapes
+    sample_batch = next(iter(test_loader))
+    
+    # Unpack batch (same pattern as training code)
+    if len(sample_batch) == 3:
+        data, labels, idx = sample_batch
+    else:
+        data, labels = sample_batch[0], sample_batch[1]
+    
+    # Apply augmentation if provided
+    if augmenter is not None and apply_augmentation_fn is not None:
+        data, labels = apply_augmentation_fn(augmenter, data, labels)
+    
+    # Move data to device (handle dict for multi-modal)
+    if isinstance(data, dict):
+        for loc in data:
+            for mod in data[loc]:
+                data[loc][mod] = data[loc][mod].to(device)
+        sample_input = data
+    else:
+        sample_input = data.to(device)
+
+    default_bitwidth = bitwidth_options[0]
+    for module in model.modules():
+        if isinstance(module, conv_class):
+            if hasattr(module, 'set_bitwidth'):
+                module.set_bitwidth(default_bitwidth)
+            elif hasattr(module, 'curr_bitwidth'):
+                module.curr_bitwidth = default_bitwidth
+    
+    with torch.no_grad():
+        _ = model(sample_input)
+    
+    # Remove hooks
+    for h in hooks:
+        h.remove()
+    
+    logging.info(f"  Captured {len(layers)} layer shapes")
     
     # Generate quantization schemes based on whether bin_size is provided
     if bitwidth_bin_size is not None:
@@ -144,34 +201,32 @@ def test_random_bitwidths(model, test_loader, loss_fn, device,
             bitwidth_options=bitwidth_options,
             bin_min=bin_min,
             bin_max=bin_max,
+            layers=layers,
+            input_shapes=input_shapes,
+            output_shapes=output_shapes,
             num_schemes=num_quantization_schemes
         )
         if quantization_schemes is None:
-            logging.error(f"Failed to generate valid schemes for bin [{bin_min}, {bin_max}]")
-            return {
-                'accuracy': 0.0,
-                'loss': float('inf'),
-                'status': 'generation_failed'
-            }
+            raise ValueError("Failed to generate valid schemes for bin [{bin_min}, {bin_max}]")
         use_pregenerated_schemes = True
+        logging.info(f"  Generated {len(quantization_schemes)} quantization schemes")
     else:
         # Uniform random sampling (original behavior)
-        logging.info("  Using uniform random sampling")
-        quantization_schemes = None
-        use_pregenerated_schemes = False
+        raise ValueError("Uniform random sampling is not supported anymore")
     
-    for i in range(num_quantization_schemes):
+    for i in range(len(quantization_schemes)):
         if use_pregenerated_schemes:
             # Use pre-generated quantization scheme with target average
-            bitwidth_list = quantization_schemes[i]
+            bitwidth_list = quantization_schemes[i][1]
+            relative_memory_consumption = quantization_schemes[i][0]
             set_all_bitwidths_given_list(model, bitwidth_list)
         else:
             # Original behavior: uniform random per layer
-            set_random_bitwidth_all_layers(model, bitwidth_options)
+            raise ValueError("This case should not happen")
         
         # Get relative memory consumption for this scheme
         # breakpoint()
-        relative_memory_consumption = get_relative_memory_consumption(model, max_bitwidth=max(bitwidth_options))
+        # relative_memory_consumption = get_relative_memory_consumption(model, max_bitwidth=max(bitwidth_options))
         
         # Run test
         test_result = validate(
@@ -183,7 +238,7 @@ def test_random_bitwidths(model, test_loader, loss_fn, device,
             'accuracy': test_result['accuracy'],
             'loss': test_result['loss'],
             'f1_macro': test_result.get('f1_macro', None),
-            'relative_memory_consumption': relative_memory_consumption if relative_memory_consumption is not None else 0.0
+            'relative_memory_consumption': relative_memory_consumption
         })
         
         # Only log first 10 schemes to avoid cluttering logs
@@ -376,6 +431,8 @@ def load_and_test_random_bitwidths(model, checkpoint_path, test_loader, loss_fn,
                 f1s = f1s[np.isfinite(f1s)]
                 logging.info(f"Uniform random macro-F1: {f1s.mean():.4f}±{f1s.std():.4f} (n={len(f1s)})")
         
+        raise ValueError(f"Uniform random sampling is not supported anymore")
+
         # Wrap results in a dictionary for consistency with multi-range case
         return {"uniform_random": test_results}
     

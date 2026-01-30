@@ -91,6 +91,22 @@ quantization:
         enable_grad_scaling: True
         grad_scaling_function: "energy"
         # training_type: "vanilla"
+        bitmixer:
+                Conv: "QuanConv"
+                loss_name: "cross_entropy"
+                bitwidth_options: [2, 4, 8]
+                weight_quantization: "lsq"
+                activation_quantization: "lsq"
+                validation_function: "random_bitwidths"
+                training_method: "bitmixer"
+                switchable_clipping: False
+                sat_weight_normalization: False
+                bn_type: "transitional"
+                bitmixer:
+                        stage1_epochs: 5
+                        stage2_epochs: 5
+                        sigma_start: 1.0
+                        sigma_end: 0.25
                 
 ResNet:
         # Architecture settings

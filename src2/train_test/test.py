@@ -56,6 +56,8 @@ from train_test.quantization_test_functions import (
 )
 from train_test.normalize import setup_normalization
 
+from train_test.rel_cost import analyze_resnet_cost
+
 from train_test.quantization_test_utils import (
     find_latest_experiment,
     find_all_epoch_checkpoints,
@@ -205,6 +207,8 @@ def main():
                     augmenter=augmenter,
                     apply_augmentation_fn=apply_augmentation
                 )
+                raise ValueError(f"Invalid test function: {test_args.test_function}, "
+                              f"must be one of: float, single_precision_quantized, random_bitwidth")
                 
             elif test_args.test_function == 'single_precision_quantized':
                 test_results = load_and_test_single_precision(
@@ -227,6 +231,9 @@ def main():
                     output_path=csv_path,
                     checkpoint_name=checkpoint_path.name
                 )
+                raise ValueError(f"Invalid test function: {test_args.test_function}, "
+                              f"must be one of: float, single_precision_quantized, random_bitwidth")
+            
                 
             elif test_args.test_function == 'random_bitwidth':
                 # breakpoint()

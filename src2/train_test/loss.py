@@ -10,6 +10,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import inspect
 
+from rel_cost import compute_conv_bitops_uniform
+
 import logging
 
 def filter_kwargs(func, kwargs):
